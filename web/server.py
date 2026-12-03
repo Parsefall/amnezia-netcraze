@@ -841,6 +841,10 @@ class Application:
             if not owned: raise PanelError(400, 'Interface is not managed by this service.')
         values = {}
         if action == 'pingcheck-apply':
+            # Older panel clients only supported ICMP and omitted the mode.
+            mode = body.get('mode', 'icmp')
+            if mode not in ('tcp443', 'icmp'):
+                raise PanelError(400, 'Select TCP 443 or ICMP.')
             try:
                 host = ipaddress.IPv4Address(body.get('host', ''))
                 if host.is_multicast or host.is_unspecified or host.is_loopback or host.is_link_local or host.is_reserved:
@@ -889,7 +893,8 @@ class Application:
             try:
                 self.ndmc('ping-check profile '+profile)
                 created = True
-                for setting in ['host '+str(host), 'mode icmp'] + [k+' '+str(v) for k,v in values.items()]:
+                probe = ['mode connect', 'port 443'] if mode == 'tcp443' else ['mode icmp']
+                for setting in ['host '+str(host)] + probe + [k+' '+str(v) for k,v in values.items()]:
                     self.ndmc('ping-check profile '+profile+' '+setting)
                 assigned = True  # A timeout/error may occur after firmware applied the command.
                 self.ndmc('interface '+iface+' ping-check profile '+profile)

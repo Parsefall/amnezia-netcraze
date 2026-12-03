@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.3
+
+- PingCheck now offers a TCP connection to port 443. Use this mode when websites load through the tunnel but the target drops ICMP echo requests.
+
 ## 0.10.2
 
 - The panel loads the tunnel list immediately and updates diagnostics in the background. Counters show a dash until their values arrive.

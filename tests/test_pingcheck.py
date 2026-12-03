@@ -97,6 +97,34 @@ class PingTests(unittest.TestCase):
         self.assertNotIn('system configuration save', self.calls)
         self.assertNotIn('NEVER_RETURN', str(result))
         self.assertFalse((self.base/'run/service.lock').exists())
+    def test_tcp_probe_settings_precede_assignment(self):
+        self.app.execute(dict(self.body, mode='tcp443'))
+        profile = self.calls[1]
+        assignment = self.calls.index('interface OpkgTun0 '+profile)
+        self.assertIn(profile+' mode connect', self.calls[:assignment])
+        self.assertIn(profile+' port 443', self.calls[:assignment])
+        self.assertNotIn(profile+' mode icmp', self.calls)
+
+    def test_legacy_and_explicit_icmp(self):
+        for extra in ({}, {'mode': 'icmp'}):
+            self.calls.clear()
+            self.app.execute(dict(self.body, **extra))
+            self.assertIn(self.calls[1]+' mode icmp', self.calls)
+            self.assertFalse(any(' port ' in cmd for cmd in self.calls))
+
+    def test_unknown_mode_rejected_before_commands(self):
+        for mode in ('tcp443 port 22', None, [], 443):
+            with self.subTest(mode=mode), self.assertRaises(w.PanelError):
+                self.app.execute(dict(self.body, mode=mode))
+        self.assertEqual(self.calls, [])
+
+    def test_tcp_port_error_retains_previous_check(self):
+        self.reject_command = lambda cmd: cmd.endswith(' port 443')
+        with self.assertRaises(w.PanelError):
+            self.app.execute(dict(self.body, mode='tcp443'))
+        self.assertFalse(any(cmd.startswith('interface ') for cmd in self.calls))
+        self.assertEqual(self.calls[-1], 'no '+self.calls[1])
+
     def test_disable_detaches_only_interface(self):
         self.app.execute({'action':'pingcheck-disable','interface':'OpkgTun0'})
         self.assertEqual(self.calls[-1], 'interface OpkgTun0 no ping-check profile')
