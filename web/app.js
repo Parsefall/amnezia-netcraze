@@ -18,13 +18,25 @@ const original=new Map([...document.querySelectorAll('[data-i18n]')].map(el=>[el
 en.failover_backup_coverage='The backup profile does not allow all required IPv4 destinations. DNS routes and policies require AllowedIPs 0.0.0.0/0.';
 ru.failover_backup_coverage='Профиль резерва не разрешает все нужные IPv4-адреса. Для DNS-маршрутов и политик нужен AllowedIPs 0.0.0.0/0.';
 const t=key=>(lang==='en'?en[key]:ru[key])||key;
+ru.retry_update='Загрузка прервалась до установки. Проверьте обновления и повторите попытку.';
+en.retry_update='The download stopped before installation. Check for updates and try again.';
+Object.assign(ru,{apply:'Проверить и применить',service_restart_failed:'Не удалось перезапустить службы. Проверьте панель и watchdog по SSH.',updateWaitTimeout:'Панель не подтвердила результат обновления. Проверьте связь с роутером и обновите страницу.'});
+Object.assign(en,{service_restart_failed:'Service restart failed. Check the panel and watchdog over SSH.',updateWaitTimeout:'Update result unavailable. Check your connection to the router and reload the page.'});
 let selected=null,creating=false,updateInfo=null,updateTimer=null,backupDirty=false;
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
 function notice(text,error=false){$('notice').textContent=text;$('notice').classList.toggle('error',error);$('notice').hidden=false;}
 function showView(id){document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!==id);document.querySelectorAll('.tab').forEach(el=>el.classList.toggle('active',el.dataset.view===id));}
 function closeEditor(){selected=null;creating=false;$('tunnel-editor').hidden=true;$('profile-key').value='';$('profile-file').value='';}
 function current(){return state?.tunnels.find(x=>x.profile===selected);}
-function signedIn(yes){$('login').hidden=yes;$('dashboard').hidden=!yes;$('logout').hidden=!yes;if(!yes){csrf='';state=null;closeEditor();for(const id of ['current-password','new-password','repeat-password'])$(id).value='';}}
+function signedIn(yes){
+ $('login').hidden=yes;$('dashboard').hidden=!yes;$('logout').hidden=!yes;
+ if(!yes){
+  csrf='';state=null;updateInfo=null;closeEditor();
+  clearTimeout(pollTimer);clearTimeout(updateTimer);updateTimer=null;
+  $('service-log').textContent='—';
+  for(const id of ['current-password','new-password','repeat-password'])$(id).value='';
+ }
+}
 async function api(path,data){const response=await fetch(path,{method:data?'POST':'GET',credentials:'same-origin',headers:data?{'Content-Type':'application/json','X-CSRF-Token':csrf}:{},body:data?JSON.stringify(data):undefined,cache:'no-store'});const result=await response.json();if(!response.ok){if(response.status===401)signedIn(false);throw Error(result.error?t(result.error):t('error'));}return result;}
 async function perform(fn){if(busy)return;busy=true;updateButtons();try{await fn();}catch(error){notice(error.message||t('error'),true);try{await refresh();}catch{}}finally{busy=false;updateButtons();}}
 function updateButtons(){
@@ -37,7 +49,7 @@ function updateButtons(){
  for(const [action,disabled] of Object.entries(rules)){const el=document.querySelector('[data-action="'+action+'"]');if(el)el.disabled=busy||updating||state.busy||disabled;}
  for(const el of document.querySelectorAll('[data-tunnel-action]')){const tunnel=state.tunnels.find(x=>x.profile===el.dataset.name);el.disabled=busy||updating||state.busy||!tunnel||(el.dataset.tunnelAction==='tunnel-up'?tunnel.active||awaitingEngine(tunnel):(!state.started||!tunnel.interface||tunnel.paused||tunnel.stopped));}
  $('check-update').disabled=busy||updating;
- $('install-update').disabled=busy||updating||!updateInfo?.available;
+ $('install-update').disabled=busy||updating||!updateInfo?.available||Boolean(updateInfo.manual_recovery);
  $('failover-form').querySelector('button').disabled=busy||updating||state.busy;
 }
 function translate(){document.documentElement.lang=lang;$('language').textContent=lang==='ru'?'EN':'RU';for(const [el,text] of original)el.textContent=lang==='en'?(en[el.dataset.i18n]||text):text;if(state)render(state);}
@@ -54,7 +66,7 @@ function openEditor(name){
  closeEditor();selected=name;creating=name===null;backupDirty=false;$('tunnel-editor').hidden=false;showView('tunnels');
  $('profile-name').value=creating?'':name;$('profile-name').readOnly=!creating;
  $('tunnel-label').value=current()?.name||name||'';
- for(const [id,value] of [['ping-host','1.1.1.1'],['ping-interval','10'],['ping-timeout','3'],['ping-fails','3'],['ping-success','2']])$(id).value=value;
+ $('ping-form').reset();
  renderEditor();$('tunnel-editor').scrollIntoView({behavior:'smooth',block:'start'});
 }
 function renderEditor(){
@@ -150,27 +162,45 @@ function renderUpdate(info){
  $('installed-version').textContent='v'+info.current;$('latest-version').textContent=info.latest||'—';
  const progress=info.progress||{},phase=progress.phase||'idle';
  let message=phase==='idle'?t(info.latest?(info.available?'updateAvailable':'updateLatest'):'updateIdle'):t(phase);
- if(progress.error&&progress.error!==phase)message+=' · '+t(progress.error);
+ if(phase==='interrupted'&&progress.error)message=t(progress.error);
+ else if(progress.error&&progress.error!==phase)message+=' · '+t(progress.error);
  if(progress.backup)message+=' · '+progress.backup;
+ if(info.available&&!info.active&&phase!=='idle'&&phase!=='rollback_failed'&&phase!=='interrupted'){
+  message=t('updateAvailable')+(phase==='complete'?'':' '+message);
+ }
  $('update-progress').textContent=message;
  const link=$('release-link');link.hidden=!info.release_url;if(info.release_url)link.href=info.release_url;
  if(info.active)watchUpdate();
 }
 function watchUpdate(){
  if(updateTimer)return;
- let polls=0;
- updateTimer=setInterval(async()=>{
-  if(++polls>150){clearInterval(updateTimer);updateTimer=null;return;}
+ const session=csrf,deadline=Date.now()+300000;
+ async function poll(){
+  if(csrf!==session)return;
   try{
-   const response=await fetch('/api/update/status',{credentials:'same-origin',cache:'no-store'});
-   if(response.status===401){clearInterval(updateTimer);updateTimer=null;location.reload();return;}
-   if(!response.ok)return;
-   const info=await response.json();renderUpdate(info);if(state)state.update=info;updateButtons();
-   if(!info.active){clearInterval(updateTimer);updateTimer=null;if(info.progress?.phase==='complete')location.reload();}
-  }catch{notice(t('updateReconnect'));}
- },2000);
+   const response=await fetch('/api/update/status',{credentials:'same-origin',cache:'no-store',signal:window.AbortSignal?.timeout?.(10000)});
+   if(csrf!==session)return;
+   if(response.status===401){location.reload();return;}
+   if(!response.ok)throw Error();
+   const info=await response.json();
+   if(csrf!==session)return;
+   renderUpdate(info);if(state)state.update=info;updateButtons();
+   if(!info.active){
+    updateTimer=null;
+    if(info.progress?.phase==='complete'){location.reload();return;}
+    notice($('update-progress').textContent,true);
+    scheduleRefresh(1500);return;
+   }
+  }catch{if(csrf===session)notice(t('updateReconnect'));}
+  if(csrf!==session)return;
+  if(Date.now()>=deadline){
+   updateTimer=null;notice(t('updateWaitTimeout'),true);scheduleRefresh(1500);return;
+  }
+  updateTimer=setTimeout(poll,2000);
+ }
+ updateTimer=setTimeout(poll,2000);
 }
-$('check-update').onclick=()=>perform(async()=>{const info=await api('/api/action',{action:'update-check'});if(state)state.update=info;renderUpdate(info);});
+$('check-update').onclick=()=>perform(async()=>{const info=await api('/api/action',{action:'update-check'});if(state)state.update=info;renderUpdate(info);$('notice').hidden=true;});
 $('install-update').onclick=()=>{if(!updateInfo?.available||!confirm(t('updateConfirm')+updateInfo.latest))return;const version=updateInfo.latest;perform(async()=>{const info=await api('/api/action',{action:'update-start',version});if(state)state.update=info;renderUpdate(info);notice(t('updateReconnect'));watchUpdate();});};
 translate();
 (async()=>{try{csrf=(await api('/api/session')).csrf;}catch{signedIn(false);return;}signedIn(true);refresh().catch(error=>notice(error.message,true));})();

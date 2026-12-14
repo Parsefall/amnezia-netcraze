@@ -354,6 +354,9 @@ import_profile() (
     [ ! -f "$STATE" ] || idx=$(awk -F '\t' -v s="$target" '$1==s {print $2}' "$STATE")
     if [ "$mode" = create ]; then
         [ ! -e "$target" ] && [ -z "$idx" ] || { log 'ERROR: profile name already used or reserved; choose another'; exit 1; }
+    elif [ -n "$idx" ] && [ ! -f "$target" ]; then
+        log 'ERROR: deleted profile name is reserved; choose another'
+        exit 1
     fi
     live=0
     if [ "$mode" != create ] && [ -f "$RUN/running" ] && [ ! -f "$BASE/paused/$name" ] && [ ! -f "$RUN/stopped-$idx" ]; then
@@ -377,7 +380,8 @@ import_profile() (
     if [ -f "$target" ]; then
         mkdir -p "$BASE/backups/imports" || exit 1
         backup=$(mktemp "$BASE/backups/imports/$name.XXXXXX") || exit 1
-        cp -p "$target" "$backup" || exit 1
+        # Preserve mktemp's private mode and show the actual backup time in the panel.
+        cat "$target" > "$backup" || { rm -f "$backup"; exit 1; }
     fi
     mv -f "$stage/profile.conf" "$target" || exit 1
     if [ "$mode" = create ]; then
@@ -441,6 +445,8 @@ case "$action" in
     enable) : > "$BASE/enabled"; echo 'Autostart enabled (does not start VPN)';;
     disable) rm -f "$BASE/enabled"; echo "Autostart disabled (VPN state unchanged)";;
     rename) [ "$#" -eq 3 ] || exit 1; rename_tunnel "$2" "$3";;
-    save) ndms_cmd 'system configuration save';;
+    save)
+        [ ! -e "$BASE/failover-journal.json" ] || { log 'ERROR: cannot save temporary failover routes'; exit 1; }
+        ndms_cmd 'system configuration save';;
     *) echo "Usage: $0 {up|start|stop|restart|status|repair N|import FILE NAME|inbox|enable|disable|rename NAME LABEL|create FILE NAME|tunnel-up NAME|tunnel-down NAME|delete NAME|save}"; exit 1;;
 esac

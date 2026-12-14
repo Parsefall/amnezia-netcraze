@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.4
+
+- Pausing or deleting an unrelated tunnel keeps the active backup in place. The panel checks for external route and policy changes before restoring the primary. `S99awg3 save` blocks persistence of temporary routes.
+- The updater distinguishes interrupted downloads from interrupted installations. A progress write failure no longer prevents a rollback attempt. If the restored panel fails to start, the updater separately attempts to start the watchdog.
+- Settings show new releases even after a successful update. Download errors include a reason and allow a retry.
+- Opening another tunnel resets the PingCheck form. The panel lists the latest 50 backups per profile. Fixed the Russian key replacement label and long tunnel names on mobile.
+- Import validates the endpoint, port and MTU before profile replacement. An import while stopped can no longer reuse a deleted profile's reserved index.
+
+The update format and VPN binaries are unchanged. To upgrade from 0.10.3, use **Settings → Application update → Check for updates → Update**. If a backup is active, wait for the primary to recover first. The 0.10.3 panel restores the original routes before downloading.
+
 ## 0.10.3
 
 - PingCheck now offers a TCP connection to port 443. Use this mode when websites load through the tunnel but the target drops ICMP echo requests.

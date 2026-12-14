@@ -372,11 +372,31 @@ class Failover:
     def snapshot(self):
         return routing_rules(self.app.ndmc('show running-config'))
 
+    @staticmethod
+    def active_state(record, current, unsupported):
+        """Check the entire touched set, including policy members renumbered by NDMS."""
+        before, after = ({r.key:r for r in map(FailoverRule, record[field])}
+                         for field in ('before', 'after'))
+        touched = before | after
+        policies = {tuple(r.prefix) for r in touched.values() if r.kind == 'policy'}
+        if (any(r.iface in unsupported for r in touched.values())
+                or any(k not in touched and tuple(r.prefix) in policies for k,r in current.items())):
+            raise PanelError(409, 'failover_route_conflict')
+        present = {k:current[k].command for k in touched if k in current}
+        if present == {k:r.command for k,r in before.items()}:
+            return 'original'  # startup-config was restored during a router reboot
+        if present == {k:r.command for k,r in after.items()}:
+            return 'active'
+        raise PanelError(409, 'failover_route_conflict')
+
     def restore(self, record):
         """Also handles a crash/timeout between any two firmware commands."""
+        current, unsupported = self.snapshot()
+        if record['phase'] == 'active' and self.active_state(record, current, unsupported) == 'original':
+            self.journal.unlink(missing_ok=True)
+            return
         before = {FailoverRule(x).key:FailoverRule(x) for x in record['before']}
         after = {FailoverRule(x).key:FailoverRule(x) for x in record['after']}
-        current, _ = self.snapshot()
         for key in before.keys() | after.keys():
             present = current.get(key)
             allowed = {x.command for x in (before.get(key), after.get(key)) if x}
@@ -533,25 +553,18 @@ class Failover:
                     self.error = ''
                     return
                 current, unsupported = self.snapshot()
-                if record:
-                    before_rules = {FailoverRule(x).key: x for x in record['before']}
-                    added_keys = {FailoverRule(x).key for x in record['after']} - before_rules.keys()
-                    # After a router reboot, startup-config may already be original.
-                    if all(k in current and current[k].command == v for k,v in before_rules.items()) and not added_keys & current.keys():
-                        self.journal.unlink(missing_ok=True)
-                        record = {}
-                        via = self.desired_targets(pairs, tunnels, {})
+                if record and self.active_state(record, current, unsupported) == 'original':
+                    self.journal.unlink(missing_ok=True)
+                    record = {}
+                    via = self.desired_targets(pairs, tunnels, {})
                 # Reconstruct the user's routing configuration from the durable journal.
                 logical = dict(current)
                 if record:
                     for line in record['after']:
                         rule = FailoverRule(line)
-                        if rule.key not in current or current[rule.key].command != line:
-                            raise PanelError(409, 'failover_route_conflict')
                         logical.pop(rule.key)
                     for line in record['before']:
                         rule = FailoverRule(line)
-                        if rule.key in logical: raise PanelError(409, 'failover_route_conflict')
                         logical[rule.key] = rule
                 mapping = {tunnels[a]['interface']:tunnels[b]['interface'] for a,b in via.items()}
                 if unsupported & mapping.keys(): raise PanelError(400, 'failover_unsupported_route')
@@ -591,6 +604,10 @@ class Failover:
                         desired[member.key] = FailoverRule(' '.join(member.prefix + [member.iface, 'order', str(order)]))
                 before = sorted(r.command for k,r in logical.items() if tuple(r.prefix) in policy_groups or k not in desired or desired[k].command != r.command)
                 after = sorted(r.command for k,r in desired.items() if tuple(r.prefix) in policy_groups or k not in logical or logical[k].command != r.command)
+                # Never create an active journal that would already conflict
+                # with an ambiguous rule on a backup or another policy member.
+                if unsupported and any(FailoverRule(line).iface in unsupported for line in before + after):
+                    raise PanelError(400, 'failover_unsupported_route')
                 if record and record['before'] == before and record['after'] == after and record['via'] == via:
                     self.error = ''
                     return
@@ -776,14 +793,16 @@ class Application:
 
     def status(self, observe=None):
         tunnels, started, ping = self.tunnel_states(observe=observe)
-        backups = []
+        by_profile = {t['profile']: [] for t in tunnels}
         for path in (self.base/'backups/imports').glob('*'):
             name, _, suffix = path.name.rpartition('.')
-            if NAME.fullmatch(name) and re.fullmatch(r'[A-Za-z0-9]{6}', suffix) and not path.is_symlink() and path.is_file():
+            if name in by_profile and re.fullmatch(r'[A-Za-z0-9]{6}', suffix) and not path.is_symlink() and path.is_file():
                 try: modified = path.stat().st_mtime
                 except FileNotFoundError: continue
-                backups.append({'id': path.name, 'profile': name, 'time': int(modified)})
-        backups.sort(key=lambda b:b['time'], reverse=True)
+                by_profile[name].append((modified, path.name))
+        backups = [{'id': identifier, 'profile': name, 'time': int(modified)}
+                   for name, copies in by_profile.items()
+                   for modified, identifier in sorted(copies, reverse=True)[:50]]
         for tunnel in tunnels:
             label = self.base/'names'/tunnel['profile']
             text = label.read_text().strip() if label.is_file() and not label.is_symlink() else ''
@@ -797,7 +816,7 @@ class Application:
             tunnel['backup'] = pairs.get(tunnel['profile'])
             tunnel['via'] = failover_state.get('via', {}).get(tunnel['profile']) if failover_state.get('phase') == 'active' else None
         active = any(tunnel['active'] for tunnel in tunnels)
-        return {'running': active, 'started': started, 'profiles': self.profiles(), 'tunnels': tunnels, 'backups': backups[:50],
+        return {'running': active, 'started': started, 'profiles': self.profiles(), 'tunnels': tunnels, 'backups': backups,
                 'enabled': (self.base/'enabled').exists(),
                 'watchdog': (self.base/'watchdog-enabled').exists(),
                 'pingcheck': ping,
@@ -818,18 +837,13 @@ class Application:
         iface = body.get('interface', '')
         if action == 'pingcheck-save' and self.failover.record():
             raise PanelError(409, 'failover_save_blocked')
-        if action == 'pingcheck-disable':
-            pairs = self.failover.pairs()
-            used = set(pairs) | set(pairs.values())
-            if used and any(t['interface'] == iface and t['profile'] in used for t in self.status()['tunnels']):
-                raise PanelError(409, 'failover_ping_in_use')
         if action != 'pingcheck-save':
             if not isinstance(iface, str) or not re.fullmatch(r'OpkgTun(0|[1-9][0-9]?)', iface):
                 raise PanelError(400, 'Select a managed VPN interface.')
             idx = iface[7:]
             managed = self.base/'managed.tsv'
             rows = managed.read_text().splitlines() if managed.exists() else []
-            owned = False
+            owner = None
             for row in rows:
                 fields = row.split('\t')
                 if len(fields) != 3: continue
@@ -837,8 +851,12 @@ class Application:
                 stem = Path(path).stem
                 if (number == idx and name == iface and NAME.fullmatch(stem)
                         and Path(path) == self.base/'conf'/(stem+'.conf')
-                        and stem in self.profiles()): owned = True
-            if not owned: raise PanelError(400, 'Interface is not managed by this service.')
+                        and stem in self.profiles()): owner = stem
+            if not owner: raise PanelError(400, 'Interface is not managed by this service.')
+            if action == 'pingcheck-disable':
+                pairs = self.failover.pairs()
+                if owner in pairs or owner in pairs.values():
+                    raise PanelError(409, 'failover_ping_in_use')
         values = {}
         if action == 'pingcheck-apply':
             # Older panel clients only supported ICMP and omitted the mode.
@@ -927,8 +945,7 @@ class Application:
             action = body.get('action')
             if action == 'update-check': return self.updater.check()
             if action == 'update-start':
-                if self.failover.record(): self.failover.reset()
-                return self.updater.start(body.get('version'))
+                return self.updater.start(body.get('version'), prepare=self.failover.reset if self.failover.record() else None)
             if (self.runpath/'update.lock').exists(): raise PanelError(409, 'update_busy')
             if action == 'failover-set':
                 return self.failover.configure(body.get('name'), body.get('backup'))
@@ -968,6 +985,8 @@ class Application:
                 name, encoded = body.get('name', ''), body.get('data', '')
                 if not isinstance(name, str) or not NAME.fullmatch(name) or name.endswith('.conf') or not isinstance(encoded, str):
                     raise PanelError(400, 'Invalid profile name or file.')
+                if action == 'import' and name not in self.profiles():
+                    raise PanelError(400, 'Unknown tunnel.')
                 try: data = base64.b64decode(encoded, validate=True)
                 except (ValueError, TypeError): raise PanelError(400, 'Invalid file encoding.') from None
                 if not 0 < len(data) <= 4*1024*1024: raise PanelError(400, 'File must be between 1 byte and 4 MiB.')
@@ -978,8 +997,21 @@ class Application:
                     os.chmod(path, 0o600)
                     return self.run_action([SERVICE, action, str(path), name])
             else: raise PanelError(400, 'Unknown action.')
-            if action in ('stop', 'tunnel-down', 'delete') and self.failover.record():
-                self.failover.reset()
+            if action in ('stop', 'tunnel-down', 'delete'):
+                record = self.failover.record()
+                via = record.get('via', {})
+                if record and action == 'delete':
+                    # A third interface may belong to a renumbered policy even
+                    # if it is neither the primary nor the selected backup.
+                    managed = self.base/'managed.tsv'
+                    rows = managed.read_text().splitlines() if managed.exists() else []
+                    interfaces = {row.split('\t')[2] for row in rows
+                                  if row.startswith(str(self.base/'conf'/(name+'.conf'))+'\t') and row.count('\t') == 2}
+                    if any(FailoverRule(line).iface in interfaces for line in record['before'] + record['after']):
+                        raise PanelError(409, 'failover_tunnel_in_use')
+                if record and (action == 'stop' or record['phase'] == 'pending'
+                               or body.get('name') in via or body.get('name') in via.values()):
+                    self.failover.reset()
             return self.run_action(args)
         except updates.UpdateError as error:
             raise PanelError(400, str(error)) from None

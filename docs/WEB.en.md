@@ -15,7 +15,7 @@ Use your router LAN IP if it differs. Sign in separately at each address. HTTP s
 
 HTTP and HTTPS share the configured panel port (8088 by default). The protocol is detected automatically for each connection. Update normally; password and certificate are retained. The former http_port setting is ignored and the separate HTTP listener is removed. During setup, --port changes the shared port. Update health checks still use HTTPS.
 
-The v0.9.1 panel runs **on the router itself** through Entware. A computer or phone only provides the browser. It has its own HTTP and HTTPS addresses; it is not a card in Netcraze's built-in Applications page. Includes Russian and English UI.
+The panel runs **on the router itself** through Entware. Open its dedicated address in a computer or phone browser. The interface supports Russian and English.
 
 Features: file/key import, existing-profile replacement, start/stop of the whole VPN service, autostart, watchdog/inbox, handshake timestamps, traffic counters, PingCheck controls and status, filtered log, backup restore and panel password change. Routing and device policies stay in the firmware UI.
 
@@ -23,7 +23,7 @@ Features: file/key import, existing-profile replacement, start/stop of the whole
 
 Requires Entware and Amnezia Netcraze. For a new router, first follow [VPN installation](../INSTALL.en.md); you can then import a profile through the panel. Prior hardware testing is limited to Netcraze Giga NC-1012, hw 1210C000, aarch64, NetcrazeOS 5.1.5, kernel 4.9-ndm-5. The owner confirmed v0.4.1 panel startup on this router; the new PingCheck form has only been tested with simulated firmware.
 
-1. Download `awg3-netcraze-arm64-userspace.tar.gz` from [v0.9.1](https://github.com/Parsefall/amnezia-netcraze/releases/tag/v0.9.1). In PC PowerShell from the download directory:
+1. Download `awg3-netcraze-arm64-userspace.tar.gz` from the [latest stable release](https://github.com/Parsefall/amnezia-netcraze/releases/latest). Open PowerShell in the download directory.
 
 ```powershell
 scp -O -P 22 .\awg3-netcraze-arm64-userspace.tar.gz root@192.168.1.1:/opt/tmp/
@@ -136,9 +136,9 @@ Deleted names and indexes remain reserved in `managed.tsv` so stale interface re
 
 If creation saves a profile but firmware rejects startup, the panel reports the error and retains the profile for editing, retry or deletion. Multi-tunnel operation has been tested against simulated firmware, not yet on physical NC-1012 hardware.
 
-## Updating from the panel (v0.9.1)
+## Updating from the panel
 
-Install v0.9.1 once using the existing `router/install-web.sh` procedure. Ensure the router has trusted CA certificates:
+If Settings already shows Application update, use that section. For a first installation, follow the `router/install-web.sh` procedure above. Downloads require trusted CA certificates on the router.
 
 ```sh
 opkg update
@@ -146,6 +146,8 @@ opkg install ca-bundle
 ```
 
 Open **Settings → Application update → Check for updates**. The panel shows the installed version and the latest stable release from `Parsefall/amnezia-netcraze`. Choose **Update** and confirm the selected version. The router downloads and installs the package itself. GitHub is contacted only when checking or installing an update.
+
+If a card shows **Using backup**, wait for the primary to recover. The panel restores the original routes before downloading. Sign back in after the restart and check the installed version.
 
 Phases: download, archive and file verification, backup, installation, panel restart and HTTPS health check. Tunnel and settings mutations are blocked during updates. After restart the page reloads; sign in with the same password. Profiles, private keys, certificate, password, names, pause/autostart flags and routes are retained. VPN tunnels are not restarted; the watchdog is briefly stopped while its scripts are replaced.
 

@@ -1,5 +1,6 @@
 """Fixed-repository, bounded, transactional hot updates. Never installs VPN binaries."""
 import hashlib
+from contextlib import suppress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,7 @@ FILES = {**{'web/'+f:'opt/lib/awg3/web/'+f for f in
          'tools/convert_profile.py':'opt/lib/awg3/convert_profile.py'}
 ENGINES = {'prebuilt/kn-1012/awg':'opt/bin/awg','prebuilt/kn-1012/amneziawg-go':'opt/bin/amneziawg-go'}
 TERMINAL = {'idle','complete','failed','rolled_back','rollback_failed','interrupted'}
+RECOVERY_REQUIRED = {'installing','restarting','rolling_back','rollback_failed'}
 
 class UpdateError(Exception): pass
 
@@ -223,19 +225,27 @@ def install_stage(stage,job,base,root,notify,command=run_command,check_health=he
         return 'complete'
     except Exception:
         if changed:
-            notify('rolling_back',backup=str(backup))
+            # A full volume can prevent progress writes. The last durable
+            # installing/restarting phase still blocks a blind retry.
+            with suppress(OSError, ValueError, UpdateError):
+                notify('rolling_back',backup=str(backup))
             try:
                 # The known-good init script can stop a failed replacement panel.
                 command([str(backup/'router/opt/etc/init.d/S101awg3-web'),'stop'])
                 for source,destination in FILES.items():
                     if digest(backup/source)!=records[source]['sha256']: raise UpdateError('backup_corrupt')
                     atomic_copy(backup/source,root/destination,records[source]['mode'])
-                command([str(web),'start']);check_health(base,info['current'])
-                command([str(watchdog),'start'])
+                try:
+                    command([str(web),'start']);check_health(base,info['current'])
+                finally:
+                    # The restored watchdog is independent of panel health.
+                    command([str(watchdog),'start'])
             except Exception: raise UpdateError('rollback_failed') from None
             raise UpdateError('rolled_back') from None
         if watchdog_stopped:
-            try: command([str(web),'start']);command([str(watchdog),'start'])
+            try:
+                try: command([str(web),'start'])
+                finally: command([str(watchdog),'start'])
             except Exception: raise UpdateError('service_restart_failed') from None
         raise UpdateError('installation_not_started') from None
 
@@ -270,11 +280,16 @@ def run_job(job,base=BASE,runpath=RUN,root=Path('/'),fetch=download,command=run_
     finally:
         if service_owned:
             (service_lock/'pid').unlink(missing_ok=True);service_lock.rmdir()
-        # Only clean paths within this job; backups and the journal are retained.
-        stage=job/'stage'
-        if stage.exists() and not stage.is_symlink() and stage.resolve().parent==job.resolve(): shutil.rmtree(stage)
-        for name in ('package.tar.gz','checksum'): (job/name).unlink(missing_ok=True)
-        (lock/'pid').unlink(missing_ok=True);lock.rmdir()
+        # A leftover download must not lock the entire panel after a successful
+        # install. Keep backups and report cleanup failures in worker.log.
+        try:
+            stage=job/'stage'
+            if stage.exists() and not stage.is_symlink() and stage.resolve().parent==job.resolve(): shutil.rmtree(stage)
+            for name in ('package.tar.gz','checksum'): (job/name).unlink(missing_ok=True)
+        except OSError:
+            print('Unable to remove temporary update files.', file=sys.stderr)
+        finally:
+            (lock/'pid').unlink(missing_ok=True);lock.rmdir()
 
 def dead_worker(lock):
     if not lock.exists() or os.name!='posix': return False
@@ -302,26 +317,38 @@ class Manager:
         progress=read_json(self.folder/'state.json',{'phase':'idle'})
         lock=self.runpath/'update.lock'
         active=lock.exists() and not dead_worker(lock)
+        recovery=not active and progress.get('phase') in RECOVERY_REQUIRED
         if not active and progress.get('phase','idle') not in TERMINAL:
-            progress=dict(progress,phase='interrupted',error='interrupted_manual_recovery')
+            progress=dict(progress,phase='interrupted',error='interrupted_manual_recovery' if recovery else 'retry_update')
         return {'current':self.current(),'latest':cached.get('tag'),
                 'available':bool(cached.get('tag') and version(cached['tag'])>version(self.current())),
-                'release_url':cached.get('url'),'active':active,'progress':progress}
+                'release_url':cached.get('url'),'active':active,'progress':progress,'manual_recovery':recovery}
+    def clear_finished_worker(self):
+        lock=self.runpath/'update.lock'
+        if not lock.exists(): return
+        if not dead_worker(lock): raise UpdateError('update_busy')
+        if read_json(self.folder/'state.json').get('phase') in RECOVERY_REQUIRED:
+            raise UpdateError('interrupted_manual_recovery')
+        (lock/'pid').unlink(missing_ok=True)
+        lock.rmdir()
     def check(self):
-        if (self.runpath/'update.lock').exists(): raise UpdateError('update_busy')
+        self.clear_finished_worker()
         release=latest(self.fetch);atomic_json(self.folder/'available.json',release)
         return self.status()
-    def start(self,tag):
+    def start(self,tag,prepare=None):
         release=read_json(self.folder/'available.json')
         if not isinstance(tag,str) or tag!=release.get('tag'): raise UpdateError('check_update_first')
         if version(tag)<=version(self.current()): raise UpdateError('no_new_version')
         previous=read_json(self.folder/'state.json')
-        if previous.get('phase') in ('installing','restarting','rolling_back','rollback_failed') and not self.status()['active']:
+        self.clear_finished_worker()
+        if previous.get('phase') in RECOVERY_REQUIRED:
             raise UpdateError('interrupted_manual_recovery')
         self.runpath.mkdir(parents=True,exist_ok=True)
         lock=self.runpath/'update.lock'
-        if dead_worker(lock):
-            (lock/'pid').unlink(missing_ok=True);lock.rmdir()
+        if (self.runpath/'service.lock').exists(): raise UpdateError('vpn_service_busy')
+        # Route restoration needs service.lock and cannot run under update.lock.
+        # Do it only after validating the selection and checking both locks.
+        if prepare is not None: prepare()
         try:lock.mkdir()
         except FileExistsError:raise UpdateError('update_busy') from None
         job=None

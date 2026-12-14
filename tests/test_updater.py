@@ -158,13 +158,65 @@ class UpdateTests(unittest.TestCase):
         u.atomic_json(self.base/'updates/available.json',self.release())
         u.atomic_json(self.base/'updates/state.json',{'phase':'installing'})
         self.assertEqual(manager.status()['progress']['phase'],'interrupted')
+        self.assertTrue(manager.status()['manual_recovery'])
+        self.assertEqual(manager.status()['progress']['error'],'interrupted_manual_recovery')
         with self.assertRaisesRegex(u.UpdateError,'interrupted_manual_recovery'):manager.start('v1.1.0')
     def test_interrupted_download_can_retry(self):
         class Process:pid=os.getpid()
         manager=u.Manager(self.base,self.run,self.root/'opt/lib/awg3/web',launch=lambda *a,**k:Process())
         u.atomic_json(self.base/'updates/available.json',self.release())
         u.atomic_json(self.base/'updates/state.json',{'phase':'downloading'})
+        self.assertFalse(manager.status()['manual_recovery'])
+        self.assertEqual(manager.status()['progress']['error'],'retry_update')
         self.assertTrue(manager.start('v1.1.0')['active'])
+
+    def test_check_after_dead_download_releases_only_update_lock(self):
+        def metadata(url, target, limit):
+            release = self.release()
+            u.atomic_json(target, {'tag_name':release['tag'], 'assets':[
+                {'name':name, 'browser_download_url':release[key], 'state':'uploaded', 'size':100}
+                for name,key in [(u.ASSET,'archive'), (u.ASSET+'.sha256','checksum')]]})
+        manager=u.Manager(self.base,self.run,self.root/'opt/lib/awg3/web',fetch=metadata)
+        self.setup_job()
+        (self.run/'update.lock/pid').write_text('99999')
+        (self.run/'service.lock').mkdir()
+        with patch.object(u, 'dead_worker', side_effect=lambda lock:lock.exists()):
+            info=manager.check()
+        self.assertTrue(info['available'])
+        self.assertFalse((self.run/'update.lock').exists())
+        self.assertTrue((self.run/'service.lock').exists())
+
+    def test_failure_writing_rollback_progress_does_not_skip_recovery(self):
+        original=u.atomic_json
+        def progress(path, value):
+            if value.get('phase') == 'rolling_back':
+                raise OSError('synthetic write failure')
+            original(path, value)
+        def health(base, version):
+            if version == '1.1.0':
+                raise u.UpdateError('panel_healthcheck_failed')
+        with patch.object(u, 'atomic_json', progress):
+            result=self.job_run(health=health)
+        self.assert_old()
+        self.assertEqual(result['phase'], 'rolled_back')
+
+    def test_panel_restart_failure_still_attempts_watchdog_recovery(self):
+        calls=[]
+        def command(args):
+            calls.append((Path(args[0]).name, args[1]))
+            if calls[-1] == ('S101awg3-web','start'):
+                raise u.UpdateError('service_command_failed')
+        result=self.job_run(command=command)
+        self.assertEqual(result['phase'],'rollback_failed')
+        self.assert_old()
+        self.assertIn(('S100awg3-watchdog','start'), calls)
+
+    def test_cleanup_error_does_not_leave_update_lock(self):
+        with patch.object(u.shutil, 'rmtree', side_effect=OSError('synthetic cleanup error')):
+            result=self.job_run()
+        self.assertEqual(result['phase'],'complete')
+        self.assertFalse((self.run/'update.lock').exists())
+        self.assertFalse((self.run/'service.lock').exists())
     def test_spawn_failure_releases_lock(self):
         def fail(*args,**kwargs):raise OSError('synthetic spawn error')
         manager=u.Manager(self.base,self.run,self.root/'opt/lib/awg3/web',launch=fail)

@@ -52,6 +52,16 @@ def url(obj):
 
 
 class ConverterTests(unittest.TestCase):
+    def test_invalid_endpoint_and_non_ascii_numbers(self):
+        for invalid in ('256.10.0.1:51820', 'vpn..test:443', 'host-:443', 'x'*64+'.net:443',
+                        'vpn.example:４４３', '192.0.2.1:0'):
+            with self.subTest(invalid=invalid), self.assertRaises(c.ConversionError):
+                c.convert(NATIVE.replace('192.0.2.1:51820',invalid).encode())
+        with self.assertRaises(c.ConversionError):
+            c.convert(NATIVE.replace('MTU = 1280','MTU = １２８０').encode())
+        for valid in ('edge-1.vpn.example:443', 'myrouter:1234', 'test.example.:1234'):
+            self.assertIn(valid, c.convert(NATIVE.replace('192.0.2.1:51820', valid).encode())[0])
+
     def test_official_export_encodings(self):
         raw = json.dumps(export()).encode()
         forms = [url(export()), raw, qt(raw), base64.urlsafe_b64encode(qt(raw)), b'vpn://'+base64.urlsafe_b64encode(raw), b'\xef\xbb\xbf'+url(export())+b'\r\n']

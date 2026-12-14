@@ -193,11 +193,22 @@ def prepare_native(text, ipv4_only=False, ignore_dns=False):
             if key in sections[section]:
                 validate_key(sections[section][key])
     mtu = sections['Interface'].get('MTU')
-    if mtu is not None and (len(mtu) > 4 or not mtu.isdecimal() or not 576 <= int(mtu) <= 9000):
+    if mtu is not None and (not re.fullmatch(r'[0-9]{3,4}', mtu) or not 576 <= int(mtu) <= 9000):
         raise ConversionError('MTU must be between 576 and 9000.')
     endpoint = sections['Peer']['Endpoint']
-    match = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9.-]*):(\d{1,5})', endpoint)
-    if not match or not 1 <= int(match[2]) <= 65535:
+    host, _, port = endpoint.rpartition(':')
+    name = host.removesuffix('.')
+    if re.fullmatch(r'[0-9.]+', host):
+        try:
+            ipaddress.IPv4Address(host)
+            valid_host = True
+        except ValueError:
+            valid_host = False
+    else:
+        valid_host = len(name) <= 253 and all(
+            re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+            for label in name.split('.'))
+    if not valid_host or not re.fullmatch(r'[0-9]{1,5}', port) or not 1 <= int(port) <= 65535:
         raise ConversionError('Endpoint must be an IPv4 address or hostname followed by a valid port.')
     # Preserve all supplied AWG parameters, including I1-I5, without guessing values.
     result = '\n\n'.join('['+section+']\n'+'\n'.join(k+' = '+v for k,v in fields.items()) for section,fields in sections.items())+'\n'

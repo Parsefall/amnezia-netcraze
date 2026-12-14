@@ -183,6 +183,24 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.calls[-1][0:2],[w.SERVICE,'create'])
         self.assertEqual(self.calls[-1][-1],'second')
         self.assertFalse(Path(self.calls[-1][2]).exists())
+
+    def test_import_cannot_recreate_a_deleted_tunnel(self):
+        self.login()
+        (self.base/'conf/router.conf').unlink()
+        body={'action':'import','name':'router','data':base64.b64encode(b'synthetic').decode()}
+        self.assertEqual(self.request('POST','/api/action',body)[0],400)
+        self.assertEqual(self.calls,[])
+
+    def test_backups_of_other_profiles_do_not_hide_this_tunnels_copy(self):
+        folder=self.base/'backups/imports'
+        folder.mkdir(parents=True)
+        (folder/'router.A1b2C3').touch()
+        (self.base/'conf/other.conf').touch()
+        for i in range(55):
+            (folder/f'other.{i:06}').touch()
+        data=self.app.status()
+        self.assertIn('router.A1b2C3', [x['id'] for x in data['backups']])
+        self.assertEqual(sum(x['profile']=='other' for x in data['backups']),50)
     def test_paused_and_unmapped_profiles(self):
         (self.base/'conf/second.conf').write_text('synthetic')
         (self.base/'paused').mkdir();(self.base/'paused/router').touch()

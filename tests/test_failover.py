@@ -287,6 +287,73 @@ class FailoverTests(unittest.TestCase):
         self.assertEqual(self.commands(), [])
         self.assertIn(self.route(1), self.active_routes())
 
+    def test_unrelated_tunnel_actions_preserve_active_backup(self):
+        self.configure()
+        self.fail_primary()
+        for action in ('tunnel-down', 'delete'):
+            self.calls.clear()
+            self.app.execute({'action':action, 'name':'c'})
+            self.assertEqual(self.commands(), [])
+            self.assertIn(self.route(1), self.active_routes())
+
+    def test_unchecked_update_never_resets_routes(self):
+        self.configure()
+        self.fail_primary()
+        self.calls.clear()
+        with self.assertRaisesRegex(w.PanelError, 'check_update_first'):
+            self.app.execute({'action':'update-start','version':'v9.0.0'})
+        self.assertEqual(self.commands(), [])
+        self.assertIn(self.route(1), self.active_routes())
+
+    def test_member_of_renumbered_policy_cannot_be_deleted(self):
+        self.policy_setup()
+        self.configure()
+        self.fail_primary()
+        self.calls.clear()
+        with self.assertRaisesRegex(w.PanelError, 'failover_tunnel_in_use'):
+            self.app.execute({'action':'delete','name':'c'})
+        self.assertEqual(self.calls, [])
+
+    def test_ambiguous_backup_rule_blocks_switch_before_first_write(self):
+        self.configure()
+        config = self.config
+        self.config = lambda: config() + 'ip route 192.0.2.1 10.1.1.1 OpkgTun1\n'
+        self.health[0] = 'fail'
+        self.calls.clear()
+        self.app.failover.tick()
+        self.assertEqual(self.app.failover.error, 'failover_unsupported_route')
+        self.assertEqual(self.commands(), [])
+        self.assertFalse(self.app.failover.journal.exists())
+
+    def test_removed_backup_route_blocks_manual_reset(self):
+        self.configure()
+        self.fail_primary()
+        self.rules.pop(w.FailoverRule(self.route(1)).key)
+        self.calls.clear()
+        with self.assertRaisesRegex(w.PanelError, 'failover_route_conflict'):
+            self.configure('a', None)
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.app.failover.record()['phase'], 'active')
+
+    def test_external_policy_member_is_not_reordered(self):
+        self.policy_setup()
+        self.configure()
+        self.fail_primary()
+        self.add('ip policy Policy0 permit global GigabitEthernet2 order 3')
+        self.calls.clear()
+        self.app.failover.tick()
+        self.assertEqual(self.app.failover.error, 'failover_route_conflict')
+        with self.assertRaisesRegex(w.PanelError, 'failover_route_conflict'):
+            self.app.failover.reset()
+        self.assertEqual(self.commands(), [])
+
+    def test_pingcheck_guard_does_not_probe_engines(self):
+        self.configure()
+        self.calls.clear()
+        with self.assertRaisesRegex(w.PanelError, 'failover_ping_in_use'):
+            self.app.execute({'action':'pingcheck-disable','interface':'OpkgTun0'})
+        self.assertEqual(self.calls, [])
+
     def test_config_description_is_not_a_firmware_error(self):
         config = self.config
         self.config = lambda: config() + 'interface ISP\n    description failed over\n!\n'

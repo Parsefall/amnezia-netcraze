@@ -5,6 +5,11 @@ import io
 import json
 import struct
 import tarfile
+import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'web'))
+import updater
 
 root = Path(__file__).resolve().parent.parent
 names = [
@@ -62,6 +67,21 @@ with tarfile.open(destination) as archive:
     for member in archive:
         assert archive.extractfile(member).read() == payload[member.name.removeprefix("awg3-userspace/")]
 print(json.dumps({"archive":str(destination),"sha256":digest,"files":len(payload)}, indent=2))
+
+# Exercise the same version, manifest, file set and engine checks as the panel.
+tag = 'v' + payload['web/VERSION'].decode('ascii').strip()
+updater.version(tag)
+if ('· ' + tag + '</span>').encode() not in payload['web/index.html']:
+    raise ValueError('Panel footer does not match web/VERSION')
+with tempfile.TemporaryDirectory() as tmp:
+    install = Path(tmp)/'installed'
+    for source, target in updater.ENGINES.items():
+        path = install/target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload[source])
+    updater.verified_stage(destination, destination.with_suffix('.gz.sha256'),
+                           Path(tmp)/'stage', tag, install, 'sha256:'+digest)
+print('Panel package checks passed for', tag)
 
 # Small offline PC utility download, separate from the router installation payload.
 import zipfile

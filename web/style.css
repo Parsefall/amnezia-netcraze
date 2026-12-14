@@ -5,3 +5,8 @@
 .tunnel-heading{display:flex;justify-content:space-between;align-items:center;gap:12px}.tunnel-heading h2{margin:0}.gear{font-size:22px;padding:4px 12px}.minimal-tunnel{display:flex;align-items:center;justify-content:space-between;gap:16px}.minimal-tunnel h2{margin:0;overflow-wrap:anywhere}#tunnel-editor{margin-top:32px}#tunnel-editor>.card,#profile-settings,#ping-settings{margin-bottom:20px}.danger-zone{border-color:#805353}button:disabled{cursor:not-allowed}
 
 #settings>.card,#settings>.grid{margin-bottom:20px}.update-card a{color:var(--accent);align-self:center}#update-progress{overflow-wrap:anywhere}
+.tunnel-heading h2,#editor-title,#ping-target,#backup-status,.minimal-tunnel small,.metric strong{min-width:0;overflow-wrap:anywhere}
+.tunnel-heading .gear,#close-editor{flex-shrink:0}
+.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+.update-card .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:480px){.minimal-tunnel{flex-direction:column;align-items:flex-start;gap:8px}}

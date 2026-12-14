@@ -180,6 +180,20 @@ sed '/^action=/,$!d' "$ROOT/router/opt/etc/init.d/S99awg3" > "$TMP/dispatch.sh"
 test ! -f "$BASE/enabled"
 test -f "$RUN/running"
 test ! -s "$TMP/calls"
+# A CLI save must never persist an active or partially restored failover.
+dispatch_save() {
+    sh -c '. "$1"; PATH="$3:$PATH"; dispatch=$2; set -- save; . "$dispatch"' sh "$TMP/lib.sh" "$TMP/dispatch.sh" "$TMP/bin"
+}
+for phase in active pending; do
+    printf '{"phase":"%s"}\n' "$phase" > "$BASE/failover-journal.json"
+    if dispatch_save >/dev/null; then
+        echo 'Temporary routes could be saved'; exit 1
+    fi
+    test ! -s "$TMP/calls"
+done
+rm "$BASE/failover-journal.json"
+dispatch_save >/dev/null
+grep -q 'system configuration save' "$TMP/calls"
 
 # Add a third tunnel while two existing ones remain undisturbed.
 sed 's/PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=/PrivateKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=/' "$TMP/new.conf" > "$TMP/third.conf"
@@ -247,6 +261,12 @@ stop_service >/dev/null
 test ! -f "$RUN/running"
 grep -Fq 'watchdog stop' "$TMP/calls"
 if repair 2 >/dev/null; then echo 'Stopped service repaired'; exit 1; fi
+# A stopped import can create a new profile, but cannot reuse a reserved index.
+sed 's/PrivateKey = .*/PrivateKey = AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=/' "$TMP/new.conf" > "$TMP/unused.conf"
+if import_profile "$TMP/unused.conf" c >/dev/null; then echo 'Reserved index reused by import'; exit 1; fi
+test ! -f "$CONF/c.conf"
+import_profile "$TMP/unused.conf" fresh >/dev/null
+test -f "$CONF/fresh.conf"
 # Corrupt / duplicate state fails closed.
 printf '%s\t2\tOpkgTun2\n' "$CONF/c.conf" >> "$STATE"
 if validate_state; then echo 'Duplicate index accepted'; exit 1; fi
